@@ -274,6 +274,7 @@ public:
     ComPtr<AvnMetalDevice> _device;
     CAMetalLayer* _layer;
     ComPtr<AvnMetalRenderTarget> _target;
+    int _displayChangeGeneration;
 }
 - (MetalRenderTarget *)initWithDevice:(const ComPtr<IAvnMetalDevice>&)device {
     _device = device.dynamicCast<AvnMetalDevice>();
@@ -283,7 +284,51 @@ public:
     _layer.opaque = false;
     _layer.device = _device->device;
     _target = comnew<AvnMetalRenderTarget>(_layer, _device);
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+                                                           selector:@selector(displaysChanged:)
+                                                               name:NSWorkspaceScreensDidWakeNotification
+                                                             object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(displaysChanged:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
     return self;
+}
+
+- (void)dealloc {
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+// After the displays sleep or get reconfigured while a window is showing, one of the drawables pooled by the
+// CAMetalLayer can come back colour-matched differently from the others, so every third frame is visibly tinted
+// until the pool is rebuilt (leaving and re-entering full screen does that as a side effect). The displays are
+// still settling when the wake notification arrives, so the pool is reset twice, a couple of seconds apart;
+// another notification in the meantime restarts the schedule.
+- (void)displaysChanged:(NSNotification*)notification {
+    auto generation = ++_displayChangeGeneration;
+    [self resetDrawablePoolAfter:2 forGeneration:generation];
+    [self resetDrawablePoolAfter:4 forGeneration:generation];
+}
+
+- (void)resetDrawablePoolAfter:(double)seconds forGeneration:(int)generation {
+    __weak MetalRenderTarget* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MetalRenderTarget* strongSelf = weakSelf;
+        if(strongSelf != nil && strongSelf->_displayChangeGeneration == generation)
+            [strongSelf resetDrawablePool];
+    });
+}
+
+// Changing maximumDrawableCount makes CAMetalLayer discard its cached drawables; the drawable size is kept.
+- (void)resetDrawablePool {
+    auto count = _layer.maximumDrawableCount;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _layer.maximumDrawableCount = count == 2 ? 3 : 2;
+    _layer.maximumDrawableCount = count;
+    [CATransaction commit];
+    [_layer setNeedsDisplay];
 }
 
 
